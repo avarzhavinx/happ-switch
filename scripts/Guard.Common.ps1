@@ -412,7 +412,7 @@ function Enable-HappGuardWithFallback($Session,$Attempts,[scriptblock]$InstallGu
             # Keep one restart available for the kill-switch outage test.
             if([int]$Session.HappRestartAttempts -eq 1 -and -not (& $canReuse $alternate)){throw}
             $state=Read-Json $script:StateFile
-            if($state.Active -and $state.Id -eq $Session.Id){Restore-GuardBackup $state}
+            if($state.Active -and $state.Id -eq $Session.Id){Restore-GuardBackup $state ([string]$Session.Id)}
         }
     }
 }
@@ -422,14 +422,56 @@ function Get-FirewallRules([string]$Store) {
     else{Get-NetFirewallRule -PolicyStore $Store -ErrorAction Stop}
 }
 
-function Restore-GuardBackup($State) {
+function Assert-GuardOwnership($State,[string]$SessionId='') {
+    if(-not $State -or -not $State.Active -or -not $State.Id -or ($SessionId -and $State.Id -ne $SessionId)){
+        throw 'Защитой владеет другая копия Happ Switch или журнал сеанса не совпадает. Восстановление остановлено.'
+    }
+    $allRules=@(Get-FirewallRules PersistentStore)
+    $rules=@($allRules | Where-Object Group -eq $script:GuardGroup)
+    $bootstrap=$true
+    if($null -ne $State.BootstrapDoH){$bootstrap=$State.BootstrapDoH -eq $true}
+    $expected=@(New-GuardRules $State.Endpoints $bootstrap $State.Exceptions -BlockTransitionTunnels:($State.BlockTransitionTunnels -eq $true))
+    $markers=@($rules | ForEach-Object {[string]$_.Description} | Where-Object {$_ -match '^HappSwitchSession=.+$'} | Sort-Object -Unique)
+    $expectedMarker='HappSwitchSession='+$State.Id
+    if($State.RuleOwnerMarker -and [string]$State.RuleOwnerMarker -ne $expectedMarker){
+        throw 'Маркер владельца журнала не совпадает. Возможна другая копия Happ Switch; правила и настройки не изменены.'
+    }
+    if($State.RuleOwnerMarker -and $markers.Count -eq 0 -and $rules.Count){
+        throw 'В новых правилах Happ Guard отсутствует маркер владельца. Возможна другая копия Happ Switch; восстановление остановлено.'
+    }
+    if($markers.Count -gt 1 -or ($markers.Count -eq 1 -and $markers[0] -ne ('HappSwitchSession='+$State.Id))){
+        throw 'Обнаружены правила другой копии Happ Switch. Они не изменены; выключите защиту из этой копии.'
+    }
+    if($markers.Count -eq 1 -and @($rules | Where-Object {[string]$_.Description -ne $markers[0]}).Count){
+        throw 'Правила Happ Guard принадлежат разным или неустановленным сеансам. Возможна другая копия Happ Switch; восстановление остановлено.'
+    }
+    # Unmarked legacy rules have to match the saved set as a whole. A marked
+    # session can identify its own remaining rules after an interrupted rollback.
+    if(-not $markers.Count -and $rules.Count -and $rules.Count -ne $expected.Count){
+        throw 'Набор правил старого сеанса Happ Guard не совпадает с журналом. Возможна другая копия Happ Switch; восстановление остановлено.'
+    }
+    foreach($rule in $rules){
+        $spec=@($expected | Where-Object Name -eq $rule.Name)
+        if($spec.Count -ne 1 -or (Get-GuardRuleMismatch $rule $spec[0])){
+            throw 'Правило Happ Guard отличается от журнала этого сеанса. Возможна другая копия Happ Switch; правила и настройки не изменены.'
+        }
+    }
+    foreach($spec in $expected){
+        if(@($rules | Where-Object Name -eq $spec.Name).Count -gt 1){
+            throw 'Правила Happ Guard продублированы. Возможна другая копия Happ Switch; восстановление остановлено.'
+        }
+    }
+    return $allRules
+}
+
+function Restore-GuardBackup($State,[string]$SessionId='') {
+    $rules=Assert-GuardOwnership $State $SessionId
     $profileNames=@($State.Profiles | ForEach-Object Name | Sort-Object)
     if(($profileNames -join ',') -ne 'Domain,Private,Public' -or @($State.Profiles |
         Where-Object {$_.DefaultOutboundAction -notin @('Allow','Block','NotConfigured')}).Count){
         throw 'Firewall profile backup is incomplete. Keep the data folder for manual recovery.'
     }
     $savedNames=@($State.DisabledAllowRules)
-    $rules=@(Get-FirewallRules PersistentStore)
     foreach($profile in $State.Profiles) {
         Set-NetFirewallProfile -PolicyStore PersistentStore -Name $profile.Name -DefaultOutboundAction $profile.DefaultOutboundAction
     }
@@ -452,7 +494,7 @@ function Restore-GuardBackup($State) {
     Write-Json $script:StateFile $State
 }
 
-function Restore-SwitchSession([switch]$ReconnectPrevious) {
+function Restore-SwitchSession([switch]$ReconnectPrevious,[scriptblock]$BeforeRestore) {
     $session=Read-Json $script:SessionFile
     if($session.OwnerSid -and $session.OwnerSid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value){
         throw 'Откройте Happ Switch с правами администратора под учётной записью, которая включила защиту.'
@@ -460,8 +502,19 @@ function Restore-SwitchSession([switch]$ReconnectPrevious) {
     $state=Read-Json $script:StateFile
     $rules=@(Get-FirewallRules PersistentStore | Where-Object Group -eq $script:GuardGroup)
     if(($state -and $state.Active) -or $rules.Count){
-        if(-not $state){throw 'Firewall backup is missing. Keep the data folder with Happ Switch.'}
-        Restore-GuardBackup $state
+        if(-not $state){throw 'Обнаружены правила Happ Guard, но отсутствует резервный журнал. Возможна другая копия Happ Switch; правила и настройки не изменены.'}
+        if(-not $session.Id){
+            throw 'Состояние защиты Happ Guard найдено без идентификатора сеанса. Возможна другая копия Happ Switch; восстановление остановлено.'
+        }
+        if($session.Phase -eq 'Off'){
+            throw 'В журнале Happ Switch сеанс выключен, а защита ещё отмечена как активная. Возможна другая копия; восстановление остановлено.'
+        }
+        Assert-GuardOwnership $state ([string]$session.Id) | Out-Null
+    }
+    if($BeforeRestore){& $BeforeRestore}
+    $session=Read-Json $script:SessionFile
+    if(($state -and $state.Active) -or $rules.Count){
+        Restore-GuardBackup $state ([string]$session.Id)
     }
     $stopError=$null
     $reconnect=$ReconnectPrevious -and $session -and $session.PreviousExit -and $session.Phase -ne 'Off' -and
@@ -492,9 +545,10 @@ function Restore-SwitchSession([switch]$ReconnectPrevious) {
     if($stopError){throw $stopError}
 }
 
-function Invoke-IPProbe([switch]$IPv6,[string]$PinnedIPv4,[switch]$AlternateIPv4,[switch]$ViaHappSocks) {
+function Invoke-IPProbe([switch]$IPv6,[string]$PinnedIPv4,[switch]$AlternateIPv4,[switch]$ViaHappSocks,[ValidateRange(1,5)][int]$TimeoutSeconds=5) {
     if($PinnedIPv4 -and $PinnedIPv4 -notmatch '^\d{1,3}(\.\d{1,3}){3}$'){throw 'Invalid pinned test address.'}
-    $curlArgs=@('-q','--connect-timeout','3','--max-time','5','-fsS')
+    $connectTimeout=[Math]::Min(3,$TimeoutSeconds)
+    $curlArgs=@('-q','--connect-timeout',[string]$connectTimeout,'--max-time',[string]$TimeoutSeconds,'-fsS')
     if($ViaHappSocks){$curlArgs+=@('--noproxy','""','--proxy','socks5h://127.0.0.1:10808')}
     else{$curlArgs+=@('--noproxy','*')}
     if($IPv6){
@@ -515,7 +569,7 @@ function Invoke-IPProbe([switch]$IPv6,[string]$PinnedIPv4,[switch]$AlternateIPv4
         [void]$process.Start()
         $output=$process.StandardOutput.ReadToEndAsync()
         $stderr=$process.StandardError.ReadToEndAsync()
-        if(-not $process.WaitForExit(7000)){$process.Kill();$process.WaitForExit()}
+        if(-not $process.WaitForExit(($TimeoutSeconds+1)*1000)){$process.Kill();$process.WaitForExit()}
         $body=$output.GetAwaiter().GetResult().Trim()
         $null=$stderr.GetAwaiter().GetResult()
         $exitCode=$process.ExitCode
@@ -542,10 +596,10 @@ function Test-DirectTCP([string]$Address,[int]$Port) {
     finally{$client.Dispose()}
 }
 
-function Test-PlainDNS([string]$Address='1.1.1.1',[string]$Name,[switch]$RequireAnswer) {
+function Test-PlainDNS([string]$Address='1.1.1.1',[string]$Name,[switch]$RequireAnswer,[ValidateRange(1,5000)][int]$TimeoutMilliseconds=1800) {
     $client=[Net.Sockets.UdpClient]::new()
     try {
-        $client.Client.ReceiveTimeout=1800
+        $client.Client.ReceiveTimeout=$TimeoutMilliseconds
         $client.Connect($Address,53)
         $packet=[Collections.Generic.List[byte]]::new()
         $packet.AddRange([byte[]]@(17,35,1,0,0,1,0,0,0,0,0,0))
@@ -569,13 +623,20 @@ function Test-PlainDNS([string]$Address='1.1.1.1',[string]$Name,[switch]$Require
     finally{$client.Dispose()}
 }
 
-function Test-HappFreshDns {
+function Test-HappFreshDns([long]$DeadlineUtcTicks=0) {
     $servers=@(Get-DnsClientServerAddress -InterfaceAlias $script:TunnelAlias -AddressFamily IPv4 -ErrorAction SilentlyContinue |
         ForEach-Object ServerAddresses)
     foreach($server in $servers){
         # Send a wire query, bypassing the Windows resolver cache.
-        if((Test-PlainDNS $server -Name 'api4.ipify.org' -RequireAnswer) -or
-            (Test-PlainDNS $server -Name 'ipinfo.io' -RequireAnswer)){return $true}
+        foreach($name in @('api4.ipify.org','ipinfo.io')){
+            $timeout=1800
+            if($DeadlineUtcTicks){
+                $remaining=[int][Math]::Floor((($DeadlineUtcTicks-[DateTime]::UtcNow.Ticks)/[TimeSpan]::TicksPerMillisecond)-1000)
+                if($remaining -le 0){return $false}
+                $timeout=[Math]::Min($timeout,$remaining)
+            }
+            if(Test-PlainDNS $server -Name $name -RequireAnswer -TimeoutMilliseconds $timeout){return $true}
+        }
     }
     return $false
 }
@@ -941,7 +1002,7 @@ function Wait-GuardPolicy($State,$Samples) {
     } {param($sample) -not $sample}
 }
 
-function Get-LiveStatus([string]$PendingSessionId='') {
+function Get-LiveStatus([string]$PendingSessionId='',[long]$DeadlineUtcTicks=0) {
     $state=Read-Json $script:StateFile
     $session=Read-Json $script:SessionFile
     $rules=@(Get-FirewallRules PersistentStore | Where-Object Group -eq $script:GuardGroup)
@@ -955,6 +1016,7 @@ function Get-LiveStatus([string]$PendingSessionId='') {
     $guard=$false
     $dns=$false
     $finding=$null
+    $onCandidate=$false
     if($sessionOpen -and $state -and $state.Id -eq $session.Id -and $rules.Count){
         $finding=Get-LiveGuardPolicy $state
         if($tunnel.AdapterUp -and $state.TunnelInterfaceGuid -and
@@ -969,10 +1031,27 @@ function Get-LiveStatus([string]$PendingSessionId='') {
         elseif($nrpt){$finding.Details=@($finding.Details)+@((Format-GuardFinding $nrpt))}
         # Probes make network requests only after the blocking policy is confirmed.
         if($healthy -and $guard -and -not $nrpt){
-            $healthy=(Invoke-IPProbe).Valid -or (Invoke-IPProbe -AlternateIPv4).Valid
+            $timeout=5
+            if($DeadlineUtcTicks){
+                $remaining=[int][Math]::Floor((($DeadlineUtcTicks-[DateTime]::UtcNow.Ticks)/[TimeSpan]::TicksPerSecond)-2)
+                if($remaining -le 0){$healthy=$false;$finding=New-GuardFinding 'VpnHttpsDeadline' 'Не хватило времени до срока проверки, чтобы подтвердить HTTPS через VPN.'}
+                else{$timeout=[Math]::Min(5,$remaining)}
+            }
+            if($healthy){
+                $healthy=(Invoke-IPProbe -TimeoutSeconds $timeout).Valid
+                if(-not $healthy -and $DeadlineUtcTicks){
+                    $remaining=[int][Math]::Floor((($DeadlineUtcTicks-[DateTime]::UtcNow.Ticks)/[TimeSpan]::TicksPerSecond)-2)
+                    if($remaining -gt 0){$healthy=(Invoke-IPProbe -AlternateIPv4 -TimeoutSeconds ([Math]::Min(5,$remaining))).Valid}
+                }elseif(-not $healthy){$healthy=(Invoke-IPProbe -AlternateIPv4).Valid}
+            }
             if(-not $healthy -and -not $finding){$finding=New-GuardFinding 'VpnHttps' 'Happ поднял туннель, но HTTPS через VPN не отвечает.'}
         }
-        if($healthy -and $guard -and -not $nrpt -and $tunnel.ConfigDns -ne 'Unknown'){$dns=Test-HappFreshDns}
+        if($healthy -and $guard -and -not $nrpt -and $tunnel.ConfigDns -ne 'Unknown'){
+            $dns=Test-HappFreshDns $DeadlineUtcTicks
+            if(-not $dns -and $DeadlineUtcTicks -and [DateTime]::UtcNow.Ticks -ge ($DeadlineUtcTicks-[TimeSpan]::FromSeconds(1).Ticks) -and -not $finding){
+                $finding=New-GuardFinding 'FreshDnsDeadline' 'Не хватило времени до срока проверки, чтобы подтвердить свежий DNS-запрос.'
+            }
+        }
         if(-not $finding){
             $finding=if(-not $guard){
                 if($recovery){New-GuardFinding 'IncompleteSession' 'Сеанс защиты не завершён или его правила отсутствуют. Восстановите его через «Выключить».'}
@@ -983,16 +1062,27 @@ function Get-LiveStatus([string]$PendingSessionId='') {
             elseif(-not $healthy){New-GuardFinding 'HappCore' "VPN-ядра Happ не готовы (Xray: $($tunnel.Xray), sing-box: $($tunnel.SingBox))."}
             elseif($tunnel.ConfigDns -eq 'Unknown'){New-GuardFinding 'HappDnsConfig' 'Конфигурация DNS в Happ отсутствует или ещё загружается.'}
             elseif(-not $dns){New-GuardFinding 'FreshDns' 'DNS-серверы happ-tun не ответили на свежий запрос.'}
-            else{New-GuardFinding 'On' 'Туннель, DNS и исходящая политика подтверждены.'}
+            else{$onCandidate=$true}
         }
     }else{$finding=New-GuardFinding 'Off' 'Happ остановлен. Правила Happ Guard сняты.'}
-    if($guard){$finding.Details=@($finding.Details)+@(Get-GuardExceptionDetails $state.Exceptions)}
     $torrent=$null
     try{$torrent=Get-QBitStatus ([bool]$guard) $state.Exceptions}catch{}
+    # Probes and torrent diagnostics may take time. Re-read ActiveStore before publishing On.
+    if($onCandidate){
+        try{$finalPolicy=Get-LiveGuardPolicy $state}
+        catch{$finalPolicy=New-GuardFinding 'FirewallPolicyRead' 'Не удалось повторно прочитать действующую политику брандмауэра; защита не подтверждена.' @($_.Exception.Message)}
+        if($finalPolicy){
+            $guard=$false
+            $finding=$finalPolicy
+            if($torrent -and $torrent.PSObject.Properties.Name -contains 'TunnelOnly'){$torrent.TunnelOnly=$false}
+        }else{$finding=New-GuardFinding 'On' 'Туннель, DNS и исходящая политика подтверждены.'}
+    }
+    if($guard){$finding.Details=@($finding.Details)+@(Get-GuardExceptionDetails $state.Exceptions)}
     [pscustomobject]@{
         Mode=$(if($finding.Code -in @('On','Off')){$finding.Code}else{'Attention'})
         Tunnel=[bool]$healthy;Dns=[bool]$dns;Guard=[bool]$guard;Rules=$rules.Count
         Phase=$(if($session){$session.Phase}else{'Off'})
+        SessionId=$(if($session){[string]$session.Id}else{''})
         DnsMode=$tunnel.ConfigDns;DnsVariant=$session.DnsVariant;RecoveryNeeded=$recovery;Torrent=$torrent
         AllowLocalNetwork=[bool]($guard -and $state.Exceptions.Lan)
         AllowTailscale=[bool]($guard -and $state.Exceptions.TailscaleProgram)
@@ -1003,6 +1093,22 @@ function Get-LiveStatus([string]$PendingSessionId='') {
     }
 }
 
-function Wait-LiveStatus([string]$PendingSessionId='') {
-    Wait-GuardCheck {Get-LiveStatus $PendingSessionId} {param($sample) $sample.Mode -in @('On','Off')} -Attempts 8 -DelaySeconds 2
+function Wait-LiveStatus([string]$PendingSessionId='',[long]$DeadlineUtcTicks=0,[scriptblock]$OnSample) {
+    if(-not $DeadlineUtcTicks){
+        return (Wait-GuardCheck {Get-LiveStatus $PendingSessionId} {param($sample) $sample.Mode -in @('On','Off')} -Attempts 8 -DelaySeconds 2)
+    }
+    $last=$null
+    for($attempt=1;$attempt -le 8;$attempt++){
+        $beforeAttempt=[int][Math]::Floor(($DeadlineUtcTicks-[DateTime]::UtcNow.Ticks)/[TimeSpan]::TicksPerMillisecond)
+        if($beforeAttempt -le 0 -or ($attempt -gt 1 -and $beforeAttempt -lt 5000)){break}
+        $last=Get-LiveStatus $PendingSessionId $DeadlineUtcTicks
+        if($OnSample){$null=& $OnSample $last}
+        if($last.Mode -in @('On','Off')){return $last}
+        $remaining=[int][Math]::Floor(($DeadlineUtcTicks-[DateTime]::UtcNow.Ticks)/[TimeSpan]::TicksPerMillisecond)
+        if($remaining -le 5000){break}
+        if($attempt -lt 8){Start-Sleep -Milliseconds ([Math]::Min(2000,$remaining-5000))}
+    }
+    if($last){return $last}
+    $session=Read-Json $script:SessionFile
+    [pscustomobject]@{Mode='Attention';Tunnel=$false;Dns=$false;Guard=$false;Rules=0;Phase=$(if($session){$session.Phase}else{'Off'});SessionId=$(if($session){[string]$session.Id}else{''});RecoveryNeeded=$true;ReasonCode='Deadline';Reason='Срок проверки состояния истёк до завершения чтения.';ReasonDetails=@();Time=[DateTimeOffset]::UtcNow.ToString('o')}
 }

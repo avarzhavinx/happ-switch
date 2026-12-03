@@ -30,7 +30,7 @@ namespace HappSwitch {
             if(Engine.Text(s,"Mode")!="On" || !Engine.Flag(s,"Guard")) throw new Exception("JSON contract failed");
             if(Engine.Flag(Engine.Parse("{}"),"Guard")) throw new Exception("Missing values must be false");
             if(!File.Exists(Engine.Script)) throw new Exception("Backend script is missing");
-            var live=Engine.Status(CancellationToken.None);
+            var live=Engine.Status(CancellationToken.None,DateTime.UtcNow.AddMilliseconds(Engine.StatusTimeout).Ticks);
             File.WriteAllText(Path.Combine(Engine.Root,"data","client-status.json"),new JavaScriptSerializer().Serialize(live));
             File.WriteAllText(Path.Combine(Engine.Root,"data","self-test.txt"),"PASS: backend path; status contract; missing-value handling; actual UI-to-PowerShell status call ("+Engine.Text(live,"Mode")+"). "+DateTime.Now.ToString("s"));
         }
@@ -39,40 +39,58 @@ namespace HappSwitch {
         internal static readonly string Root=AppDomain.CurrentDomain.BaseDirectory;
         internal static readonly string Script=Path.Combine(Root,"scripts","Controller.ps1");
         internal static readonly string Data=Path.Combine(Root,"data");
-        internal const int StatusTimeout=25000, OperationTimeout=180000, SettingsTimeout=45000;
+        internal const int StatusTimeout=25000, StatusTransportGrace=2500, OperationTimeout=180000, SettingsTimeout=45000;
         internal static readonly string PowerShell=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),"System32","WindowsPowerShell","v1.0","powershell.exe");
         internal static Dictionary<string,object> Parse(string json) { return new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(json.Trim('\uFEFF',' ','\r','\n')); }
         internal static string Text(Dictionary<string,object> d,string k) { return d!=null && d.ContainsKey(k) && d[k]!=null ? Convert.ToString(d[k]) : ""; }
         internal static bool Flag(Dictionary<string,object> d,string k) { return d!=null && d.ContainsKey(k) && d[k] is bool && (bool)d[k]; }
         internal static string Quote(string value) { if(value.IndexOf('"')>=0) throw new ArgumentException("Invalid path"); return "\""+value+"\""; }
-        internal static Dictionary<string,object> Status(CancellationToken cancel) {
+        internal static Dictionary<string,object> Status(CancellationToken cancel,long deadlineUtcTicks) {
             using(var p=new Process()) {
-                p.StartInfo=new ProcessStartInfo(PowerShell,"-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "+Quote(Script)+" -Action Status") {
+                p.StartInfo=new ProcessStartInfo(PowerShell,"-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "+Quote(Script)+" -Action Status -DeadlineUtcTicks "+deadlineUtcTicks) {
                     UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true,
                     StandardOutputEncoding=Encoding.UTF8
                 };
-                var elapsed=Stopwatch.StartNew();
+                object outputLock=new object();
+                Dictionary<string,object> latest=null;
+                var outputDone=new TaskCompletionSource<bool>();
+                p.OutputDataReceived+=(sender,e)=>{
+                    if(e.Data==null){outputDone.TrySetResult(true);return;}
+                    try {
+                        var sample=Parse(e.Data);
+                        string mode=Text(sample,"Mode");
+                        if(mode=="On"||mode=="Off"||mode=="Attention"||mode=="Unknown")
+                            lock(outputLock)latest=sample;
+                    } catch(Exception){}
+                };
                 cancel.ThrowIfCancellationRequested();
                 p.Start();
-                var output=p.StandardOutput.ReadToEndAsync();
                 var error=p.StandardError.ReadToEndAsync();
+                p.BeginOutputReadLine();
+                bool expired=false;
                 while(!p.WaitForExit(100)) {
-                    if(!cancel.IsCancellationRequested && elapsed.ElapsedMilliseconds<StatusTimeout)continue;
+                    if(!cancel.IsCancellationRequested && DateTime.UtcNow.Ticks<deadlineUtcTicks)continue;
+                    expired=!cancel.IsCancellationRequested;
                     try {p.Kill();} catch(InvalidOperationException){} catch(Win32Exception){}
-                    cancel.ThrowIfCancellationRequested();
-                    throw new TimeoutException("Проверка состояния превысила время ожидания.");
+                    try {p.WaitForExit(500);} catch(InvalidOperationException){}
+                    break;
                 }
-                int remaining=Math.Max(0,StatusTimeout-(int)elapsed.ElapsedMilliseconds);
-                if(!Task.WaitAll(new Task[] {output,error},remaining,cancel))throw new TimeoutException("Не получен ответ проверки.");
-                if(string.IsNullOrWhiteSpace(output.Result)) throw new Exception("Не удалось прочитать состояние. "+error.Result);
-                var status=Parse(output.Result);
-                string mode=Text(status,"Mode");
-                if(mode!="On"&&mode!="Off"&&mode!="Attention"&&mode!="Unknown")
-                    throw new Exception("Сценарий вернул неполный ответ о состоянии защиты.");
-                return status;
+                int drain=Math.Max(500,StatusTransportGrace-1000);
+                if(!outputDone.Task.Wait(drain)) {
+                    if(!p.HasExited) {try {p.Kill();} catch(InvalidOperationException){} catch(Win32Exception){}}
+                    try {p.WaitForExit(500);} catch(InvalidOperationException){}
+                    outputDone.Task.Wait(100);
+                }
+                cancel.ThrowIfCancellationRequested();
+                Dictionary<string,object> status;
+                lock(outputLock)status=latest;
+                if(status!=null)return status;
+                if(expired)throw new TimeoutException("Проверка состояния превысила время ожидания.");
+                string errorText=error.Wait(300)?error.Result:"";
+                throw new Exception("Не удалось прочитать состояние. "+errorText);
             }
         }
-        internal static async Task<Dictionary<string,object>> Operate(string action,string id,string cancelId,int timeout) {
+        internal static async Task<Dictionary<string,object>> Operate(string action,string id,string cancelId,int timeout,string expectedSessionId="") {
             var sid=WindowsIdentity.GetCurrent().User.Value;
             bool emergency=action=="EmergencyOff";
             string script=emergency?Path.Combine(Root,"scripts","Emergency-Off.ps1"):Script;
@@ -86,17 +104,49 @@ namespace HappSwitch {
             start.WindowStyle=ProcessWindowStyle.Hidden;
             using(var p=await Task.Run(()=>Process.Start(start)).ConfigureAwait(false)) {
                 if(p==null)throw new InvalidOperationException("Windows не запустила сценарий.");
-                var exited=new TaskCompletionSource<bool>();
-                p.Exited+=(sender,argsEx)=>exited.TrySetResult(true);
-                p.EnableRaisingEvents=true;
-                if(p.HasExited)exited.TrySetResult(true);
-                await exited.Task.ConfigureAwait(false);
+                var launcherExit=ProcessExit(p);
+                if(emergency)await WaitForEmergencyExit(launcherExit,id,sid).ConfigureAwait(false);
+                else await launcherExit.ConfigureAwait(false);
             }
             var path=Path.Combine(Data,id+".result.json");
-            if(!File.Exists(path)) throw new Exception("Операция прервалась. Нажмите «Проверить», затем «Выключить» для восстановления.");
+            if(!File.Exists(path) && emergency) {
+                string launchPath=Path.Combine(Data,id+".launch.json");
+                var launch=ReadJournal(launchPath);
+                if(launch!=null && Text(launch,"OperationId")==id && Text(launch,"Action")==action)return launch;
+            }
+            if(!File.Exists(path)) throw new Exception("Операция не записала результат. Нажмите «Проверить», затем «Выключить» для восстановления.");
             var r=Parse(File.ReadAllText(path));
             if(Text(r,"OperationId")!=id || Text(r,"Action")!=action) throw new Exception("Результат относится к другой операции.");
+            if(expectedSessionId.Length!=0 && Text(r,"SessionId").Length!=0 && Text(r,"SessionId")!=expectedSessionId)
+                throw new Exception("Результат относится к другому сеансу защиты.");
             return r;
+        }
+        static Task ProcessExit(Process process) {
+            var exited=new TaskCompletionSource<bool>();
+            process.Exited+=(sender,args)=>exited.TrySetResult(true);
+            process.EnableRaisingEvents=true;
+            if(process.HasExited)exited.TrySetResult(true);
+            return exited.Task;
+        }
+        static async Task WaitForEmergencyExit(Task launcherExit,string id,string sid) {
+            string path=Path.Combine(Data,id+".child.json");
+            while(true) {
+                var record=ReadJournal(path);
+                if(record==null&&launcherExit.IsCompleted)record=ReadJournal(Path.Combine(Data,id+".progress.json"));
+                if(Text(record,"OperationId")==id&&Text(record,"Action")=="EmergencyOff") {
+                    using(var child=OpenControllerProcess(record,sid)) {
+                        if(child!=null) {
+                            Task childExit=null;
+                            try {childExit=ProcessExit(child);}
+                            catch(InvalidOperationException){} catch(Win32Exception){}
+                            if(childExit!=null){await childExit.ConfigureAwait(false);return;}
+                        }
+                    }
+                }
+                // The elevated launcher also waits for its child if Windows denies us a process handle.
+                if(launcherExit.IsCompleted)return;
+                await Task.WhenAny(launcherExit,Task.Delay(250)).ConfigureAwait(false);
+            }
         }
         internal static Dictionary<string,object> ReadJournal(string path) {
             try {return Parse(File.ReadAllText(path));}
@@ -104,7 +154,7 @@ namespace HappSwitch {
             return null;
         }
         internal sealed class RecoveryEvidence {
-            internal string Phase="", PendingId="";
+            internal string Phase="", PendingId="", PendingAction="";
             internal bool RecordedActive,StaleProgress;
         }
         internal static RecoveryEvidence ReadRecovery() {
@@ -114,26 +164,56 @@ namespace HappSwitch {
             result.Phase=Text(session,"Phase");
             if(result.Phase.Length==0)result.Phase=Text(state,"Phase");
             result.RecordedActive=Flag(state,"Active");
-            if(result.Phase=="Starting")result.PendingId=JournalId(Text(session,"Id"));
-            if(result.Phase=="Stopping")result.PendingId=JournalId(Text(session,"ShutdownOperationId"));
-            try {
-                var directory=new DirectoryInfo(Data);
-                var latestResult=directory.EnumerateFiles("*.result.json").OrderByDescending(file=>file.LastWriteTimeUtc).FirstOrDefault();
-                var latestProgress=directory.EnumerateFiles("*.progress.json").OrderByDescending(file=>file.LastWriteTimeUtc).FirstOrDefault();
-                if(latestProgress!=null&&(latestResult==null||latestProgress.LastWriteTimeUtc>latestResult.LastWriteTimeUtc)) {
-                    string id=JournalId(latestProgress.Name.Substring(0,latestProgress.Name.Length-".progress.json".Length));
-                    var progress=ReadJournal(latestProgress.FullName);
-                    if(id.Length!=0 && Text(progress,"Action")!="TorrentConfig" && !File.Exists(Path.Combine(Data,id+".result.json"))) {
-                        result.StaleProgress=true;
-                        if(result.PendingId.Length==0)result.PendingId=id;
-                    }
-                }
-            } catch(IOException){} catch(UnauthorizedAccessException){}
+            string sessionId=JournalId(Text(session,"Id"));
+            if(sessionId.Length==0||(result.Phase!="Starting"&&result.Phase!="Stopping"))return result;
+
+            bool starting=result.Phase=="Starting";
+            bool legacy=!session.ContainsKey("ShutdownAction");
+            string id=starting?sessionId:JournalId(Text(session,"ShutdownOperationId"));
+            if(id.Length==0)return result;
+            var progress=ReadJournal(Path.Combine(Data,id+".progress.json"));
+            string action=starting?"On":legacy?Text(progress,"Action"):Text(session,"ShutdownAction");
+            if(!starting&&action!="Off"&&action!="EmergencyOff")return result;
+            if(!MatchesJournal(progress,id,action,sessionId,legacy))return result;
+
+            var completion=ReadJournal(Path.Combine(Data,id+".result.json"));
+            if(MatchesJournal(completion,id,action,sessionId,legacy))return result;
+            result.PendingId=id;
+            result.PendingAction=action;
+            using(var process=OpenControllerProcess(progress,WindowsIdentity.GetCurrent().User.Value))result.StaleProgress=process==null;
             return result;
+        }
+        static bool MatchesJournal(Dictionary<string,object> record,string id,string action,string sessionId,bool legacy) {
+            if(record==null)return false;
+            string rawSession=Text(record,"SessionId"), recorded=JournalId(rawSession);
+            if(rawSession.Length!=0&&recorded.Length==0)return false;
+            return OperationState.MatchesOperationRecord(id,action,sessionId,Text(record,"OperationId"),Text(record,"Action"),
+                recorded,record.ContainsKey("SessionId"),legacy);
+        }
+        static Process OpenControllerProcess(Dictionary<string,object> record,string sid) {
+            int pid;long ticks;
+            if(Text(record,"OwnerSid")!=sid||!int.TryParse(Text(record,"ControllerPid"),out pid)||
+                !long.TryParse(Text(record,"ControllerStartTimeUtcTicks"),out ticks))return null;
+            Process process=null;
+            try {
+                process=Process.GetProcessById(pid);
+                if(process.StartTime.ToUniversalTime().Ticks==ticks&&!process.HasExited&&
+                    string.Equals(process.ProcessName,"powershell",StringComparison.OrdinalIgnoreCase))return process;
+            } catch(ArgumentException){} catch(InvalidOperationException){} catch(Win32Exception){}
+            if(process!=null)process.Dispose();
+            return null;
         }
         static string JournalId(string value) {
             Guid id;
             return Guid.TryParseExact(value,"N",out id)?id.ToString("N"):"";
+        }
+        internal static string CurrentSessionId() {
+            return JournalId(Text(ReadJournal(Path.Combine(Data,"session.json")),"Id"));
+        }
+        internal static Dictionary<string,object> ReadOperationProgress(string id,string action,string expectedSessionId) {
+            if(string.IsNullOrEmpty(id)||string.IsNullOrEmpty(action))return null;
+            var progress=ReadJournal(Path.Combine(Data,id+".progress.json"));
+            return MatchesJournal(progress,id,action,expectedSessionId,false)?progress:null;
         }
     }
     sealed class SwitchForm : Form {
@@ -159,6 +239,7 @@ namespace HappSwitch {
         bool allowClose,closePrompt,closingOff,startupRecovery,emergencyTimedOut,cleanupPending;
         string emergencyId="",pendingEmergencyId="",recoveryTarget="";
         Task<bool> emergencyTask;
+        Task<Dictionary<string,object>> emergencyWorker;
         CancellationTokenSource statusCancel;
         int viewRevision;
         long enableCooldownUntil;
@@ -358,7 +439,8 @@ namespace HappSwitch {
         }
         void Buttons() {
             bool emergencyRunning=emergencyId.Length!=0;
-            bool available=!operations.Busy&&!operations.Checking&&!emergencyRunning;
+            bool workerRunning=emergencyWorker!=null&&!emergencyWorker.IsCompleted;
+            bool available=!operations.Busy&&!operations.Checking&&!emergencyRunning&&!workerRunning;
             bool timedOut=operations.TimedOut||emergencyTimedOut;
             int remaining=EnableCooldownRemaining();
             on.Enabled=available&&operations.CanEnable&&!startupRecovery&&!timedOut&&remaining==0;
@@ -367,11 +449,11 @@ namespace HappSwitch {
             emergency.Visible=operations.CanEmergency||startupRecovery||emergencyRunning||timedOut;
             emergency.Enabled=true;
             refresh.Text=timedOut||startupRecovery?"Обновить статус":"Проверить";
-            refresh.Enabled=available;
+            refresh.Enabled=!operations.Busy&&!operations.Checking&&!emergencyRunning;
             recover.Visible=restart.Visible=startupRecovery;
             restart.Enabled=available;
             torrentConfig.Enabled=available&&!timedOut&&!startupRecovery;
-            cleanup.Enabled=available&&!cleanupPending;
+            cleanup.Enabled=available&&!cleanupPending&&!timedOut&&!startupRecovery;
         }
         int EnableCooldownRemaining() {
             long remaining=enableCooldownUntil-Stopwatch.GetTimestamp();
@@ -406,12 +488,13 @@ namespace HappSwitch {
                 Buttons();
                 Dictionary<string,object> status;
                 Engine.RecoveryEvidence evidence=null;
-                var check=Task.Run(()=>Tuple.Create(Engine.Status(cancel.Token),Engine.ReadRecovery()));
+                long deadline=DateTime.UtcNow.AddMilliseconds(Engine.StatusTimeout).Ticks;
+                var check=Task.Run(()=>Tuple.Create(Engine.Status(cancel.Token,deadline),Engine.ReadRecovery()));
                 try {
-                    if(!await OperationState.WaitWithin(check,Engine.StatusTimeout)) {
+                    if(!await OperationState.WaitWithin(check,Engine.StatusTimeout+Engine.StatusTransportGrace+1000)) {
                         cancel.Cancel();
                         ObserveTask(check);
-                        throw new TimeoutException("Проверка состояния превысила 25 секунд.");
+                        throw new TimeoutException("Проверка состояния не ответила в отведённый срок.");
                     }
                     var reading=await check;
                     status=reading.Item1;
@@ -424,9 +507,13 @@ namespace HappSwitch {
                 if(IsDisposed||revision!=viewRevision)return;
                 string liveMode=Engine.Text(status,"Mode");
                 if(evidence!=null) {
-                    startupRecovery=OperationState.NeedsStartupRecovery(evidence.Phase,evidence.RecordedActive,liveMode,
-                        Engine.Flag(status,"RecoveryNeeded"),evidence.StaleProgress);
-                    recoveryTarget=evidence.PendingId;
+                    bool staleProgress=evidence.StaleProgress && !(liveMode=="Off"&&!Engine.Flag(status,"RecoveryNeeded"));
+                    bool verifiedOff=liveMode=="Off"&&!Engine.Flag(status,"RecoveryNeeded");
+                    if(verifiedOff&&evidence.StaleProgress)operations.CompletePending(evidence.PendingId);
+                    string phaseForRecovery=verifiedOff&&evidence.StaleProgress?"Off":evidence.Phase;
+                    startupRecovery=OperationState.NeedsStartupRecovery(phaseForRecovery,verifiedOff&&evidence.StaleProgress?false:evidence.RecordedActive,liveMode,
+                        Engine.Flag(status,"RecoveryNeeded"),staleProgress);
+                    recoveryTarget=verifiedOff||evidence.PendingAction=="EmergencyOff"?"":evidence.PendingId;
                 }
                 if(pendingEmergencyId.Length==0&&(liveMode=="On"||liveMode=="Off"))emergencyTimedOut=false;
                 Render(status);
@@ -595,7 +682,9 @@ namespace HappSwitch {
         void ReadProgress() {
             string id=emergencyId.Length!=0?emergencyId:operations.OperationId;
             if(id.Length==0)return;
-            string message=Engine.Text(Engine.ReadJournal(Path.Combine(Engine.Data,id+".progress.json")),"Message");
+            string action=emergencyId.Length!=0?"EmergencyOff":operations.Action;
+            string expectedSession=action=="On"?id:Engine.CurrentSessionId();
+            string message=Engine.Text(Engine.ReadOperationProgress(id,action,expectedSession),"Message");
             if(message.Length!=0)phase.Text=message;
         }
         Task<bool> Toggle(string action) {
@@ -610,9 +699,12 @@ namespace HappSwitch {
         }
         Task<bool> RequestEmergency() {
             if(emergencyTask!=null&&!emergencyTask.IsCompleted)return emergencyTask;
+            if(emergencyWorker!=null&&!emergencyWorker.IsCompleted) {
+                phase.Text="Аварийное выключение ещё выполняется. Дождитесь его завершения или проверьте статус.";
+                return Task.FromResult(false);
+            }
             string target=operations.Action=="Cleanup"?"":operations.OperationId;
             if(target.Length==0)target=operations.PendingOperationId;
-            if(target.Length==0)target=pendingEmergencyId;
             if(target.Length==0)target=recoveryTarget;
             emergencyTask=RunOperation("EmergencyOff",target);
             return emergencyTask;
@@ -628,6 +720,7 @@ namespace HappSwitch {
             int revision=++viewRevision;
             ClearEnableFailure();
             bool timedOut=false,success=false,confirmedOff=false;
+            string operationNotice="";
             Task<Dictionary<string,object>> worker=null;
             try {
                 if(statusCancel!=null)statusCancel.Cancel();
@@ -638,10 +731,16 @@ namespace HappSwitch {
                 badge.Text="ПЕРЕКЛЮЧЕНИЕ";badge.ForeColor=muted;
                 foreach(var value in values){value.Text="…";value.ForeColor=muted;}
                 int timeout=action=="TorrentConfig"?Engine.SettingsTimeout:Engine.OperationTimeout;
-                worker=Engine.Operate(action,id,target,timeout);
+                string sessionId=action=="On"?id:Engine.CurrentSessionId();
+                worker=Engine.Operate(action,id,target,timeout,sessionId);
+                if(isEmergency)emergencyWorker=worker;
                 if(!await OperationState.WaitWithin(worker,timeout)){
                     timedOut=true;
-                    Record(id,DateTimeOffset.Now,ActionText(action)+" · Операция зависла. Время ожидания истекло.");
+                    string message=isEmergency
+                        ?"Аварийное выключение ещё выполняется. Проверьте статус; повторный запуск станет доступен после завершения."
+                        :"Операция ещё выполняется. Проверьте статус; повтор станет доступен после завершения.";
+                    phase.Text=message;
+                    Record(id,DateTimeOffset.Now,ActionText(action)+" · "+message);
                     return false;
                 }
                 var result=await worker;
@@ -664,6 +763,7 @@ namespace HappSwitch {
                 if(status!=null)Render(status);
                 else if(!success)operations.Invalidate();
                 if(!success) {
+                    operationNotice=Engine.Text(result,"Error");
                     if(action=="On") {
                         SetEnableFailure(Engine.Text(result,"Error"),Engine.Text(result,"Hint"),ResultReasonDetails(result,status),Engine.Text(result,"RecoveryMessage"));
                     } else {
@@ -687,6 +787,7 @@ namespace HappSwitch {
                 var windowsError=ex as Win32Exception;
                 bool uacDenied=windowsError!=null&&windowsError.NativeErrorCode==1223;
                 string message=uacDenied?"Запрос Windows отменён.":"Операция завершилась без подтверждённого результата.";
+                operationNotice=message;
                 Record(id,DateTimeOffset.Now,ActionText(action)+" · "+message+" · "+ex.Message);
                 if(revision==viewRevision) {
                     if(!uacDenied)operations.Invalidate();
@@ -708,19 +809,60 @@ namespace HappSwitch {
                     if(timedOut)ApplyOperationNotice();
                     Buttons();
                 }
-                if(timedOut)WatchOperation(worker,id,isEmergency);
+                if(timedOut)WatchOperation(worker,id,action,isEmergency,target,revision);
                 else if(worker!=null&&!worker.IsCompleted)ObserveTask(worker);
             }
-            if(!success && !IsDisposed && revision==viewRevision && !closingOff)await RefreshStatus(afterOperation:true);
+            if(!success && !IsDisposed && revision==viewRevision && !closingOff) {
+                await RefreshStatus(afterOperation:true);
+                if(!IsDisposed&&revision==viewRevision&&operationNotice.Length!=0)phase.Text=operationNotice;
+            }
             return isOff?confirmedOff:success;
         }
-        async void WatchOperation(Task worker,string id,bool isEmergency) {
-            try {await worker;} catch(Exception){}
+        async void WatchOperation(Task<Dictionary<string,object>> worker,string id,string action,bool isEmergency,string target,int revision) {
+            Dictionary<string,object> late=null;
+            Exception failure=null;
+            try {late=await worker;} catch(Exception ex) {failure=ex;}
+            if(isEmergency&&ReferenceEquals(emergencyWorker,worker))emergencyWorker=null;
             if(IsDisposed)return;
+            bool matches=late!=null&&Engine.Text(late,"OperationId")==id&&Engine.Text(late,"Action")==action;
+            object lateStatusValue;
+            var lateStatus=late!=null&&late.TryGetValue("Status",out lateStatusValue)?lateStatusValue as Dictionary<string,object>:null;
+            bool confirmedOff=matches&& (action=="Off"||isEmergency) && Engine.Flag(late,"Success") &&
+                Engine.Text(lateStatus,"Mode")=="Off";
+            string lateMessage="Операция завершилась без подтверждённого результата.";
+            if(failure is Win32Exception && ((Win32Exception)failure).NativeErrorCode==1223)
+                lateMessage="Запрос Windows отменён. Состояние защиты перепроверено.";
+            else if(failure!=null)lateMessage="Операция не записала результат. Проверьте статус и используйте «Выключить» для восстановления.";
+            else if(matches) {
+                if(!Engine.Flag(late,"Success"))lateMessage=Engine.Text(late,"Error").Length==0?lateMessage:Engine.Text(late,"Error");
+                else if(action=="On")lateMessage="Включение защиты завершено.";
+                else if(action=="TorrentConfig")lateMessage="Настройка qBittorrent завершена.";
+                else lateMessage="Операция завершилась.";
+            }
+            else if(late!=null)lateMessage="Получен результат другой операции. Он проигнорирован; проверьте статус.";
+            if(matches) {
+                var entry=ResultEntry(late,DateTimeOffset.Now);
+                Record(entry.Id,entry.Time,entry.Message);
+            } else if(failure!=null)Record(id,DateTimeOffset.Now,ActionText(action)+" · "+lateMessage+" · "+failure.Message);
             if(isEmergency) {
-                if(pendingEmergencyId==id)pendingEmergencyId="";
-            } else operations.CompletePending(id);
-            await RefreshStatus(afterOperation:true);
+                if(pendingEmergencyId==id) {pendingEmergencyId="";emergencyTimedOut=false;}
+                if(confirmedOff&&revision==viewRevision) {
+                    cancelledOperationId=target;
+                    operations.CompletePending(target);
+                    startupRecovery=false;recoveryTarget="";
+                    if(lateStatus!=null)Render(lateStatus);
+                }
+            } else if(operations.IsPending(id,action))operations.CompletePending(id);
+            if(!IsDisposed&&revision==viewRevision) {
+                Buttons();
+                await RefreshStatus(afterOperation:true);
+                if(IsDisposed||revision!=viewRevision)return;
+                if(confirmedOff)phase.Text=isEmergency?"Аварийное выключение завершено. Happ и защита выключены.":"Готово. Happ и защита выключены.";
+                else if(action=="On"&&!matches)SetEnableFailure(lateMessage,"Обновите статус перед повторной попыткой.",failure==null?"":failure.Message,"");
+                else if(action=="On"&&matches&&!Engine.Flag(late,"Success"))SetEnableFailure(lateMessage,Engine.Text(late,"Hint"),ResultReasonDetails(late,lateStatus),Engine.Text(late,"RecoveryMessage"));
+                else {phase.Text=lateMessage;if(failure!=null)reasonTooltip.SetToolTip(phase,failure.Message);}
+                Buttons();
+            }
         }
         static async void ObserveTask(Task worker) {
             try {await worker.ConfigureAwait(false);} catch(Exception){}
@@ -736,7 +878,7 @@ namespace HappSwitch {
             return result.Task;
         }
         async Task CleanPrivacy() {
-            if(cleanupPending||emergencyId.Length!=0||!operations.BeginOperation(Guid.NewGuid().ToString("N"),"Cleanup"))return;
+            if(cleanupPending||emergencyId.Length!=0||(emergencyWorker!=null&&!emergencyWorker.IsCompleted)||!operations.BeginOperation(Guid.NewGuid().ToString("N"),"Cleanup"))return;
             Task worker=null;
             bool timedOut=false;
             try {

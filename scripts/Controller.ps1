@@ -11,7 +11,7 @@
 function Set-Progress([string]$Message) {
     try{
         Write-Json (Join-Path $script:DataDirectory ($OperationId+'.progress.json')) @{
-            OperationId=$OperationId;Action=$Action;OwnerSid=$ExpectedSid;ControllerPid=$PID
+            OperationId=$OperationId;Action=$Action;SessionId=$result.SessionId;OwnerSid=$ExpectedSid;ControllerPid=$PID
             ControllerStartTimeUtcTicks=$script:ControllerStartTimeUtcTicks
             Time=[DateTimeOffset]::UtcNow.ToString('o');DeadlineUtcTicks=$DeadlineUtcTicks;Message=$Message
         }
@@ -36,7 +36,8 @@ function Set-SessionStopping {
             throw 'Open Happ Switch with the Windows account that enabled protection before restoring it.'
         }
         $session.Phase='Stopping'
-        $session.ShutdownOperationId=$OperationId
+        $session | Add-Member -NotePropertyName ShutdownOperationId -NotePropertyValue $OperationId -Force
+        $session | Add-Member -NotePropertyName ShutdownAction -NotePropertyValue $Action -Force
         Write-Json $script:SessionFile $session
     }
 }
@@ -64,12 +65,13 @@ $locked=$false
 $started=$false
 $result=$null
 $resultFile=$null
+$script:StatusSampleWritten=$false
 try {
     if($Action -ne 'Status'){
         if($OperationId -notmatch '^[a-f0-9]{32}$'){throw 'Invalid operation identifier.'}
         $resultFile=Join-Path $script:DataDirectory ($OperationId+'.result.json')
         if($DeadlineUtcTicks -le 0){$DeadlineUtcTicks=[DateTime]::UtcNow.AddMinutes(2).Ticks}
-        $result=[ordered]@{OperationId=$OperationId;Action=$Action;Success=$false;Error=$null;Hint=$null;ReasonCode=$null;Mode=$null;RecoveryNeeded=$false;ReasonDetails=@();RecoveryMessage=$null;Status=$null;InternetWorking=$null;Checks=$null;TorrentSetup=$null;TorrentWarning=$null;DnsVariant=$null;ConnectionAttempts=[Collections.Generic.List[object]]::new()}
+        $result=[ordered]@{OperationId=$OperationId;Action=$Action;SessionId='';Success=$false;Error=$null;Hint=$null;ReasonCode=$null;Mode=$null;RecoveryNeeded=$false;ReasonDetails=@();RecoveryMessage=$null;Status=$null;InternetWorking=$null;Checks=$null;TorrentSetup=$null;TorrentWarning=$null;DnsVariant=$null;ConnectionAttempts=[Collections.Generic.List[object]]::new()}
         Assert-Administrator
         if([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ne $ExpectedSid){
             throw 'Approve UAC using the same Windows account that runs Happ.'
@@ -95,11 +97,21 @@ try {
         throw 'Другая операция защиты ещё выполняется; аварийное восстановление не подтверждено.'
     }
     if($Action -eq 'Status'){
-        Wait-LiveStatus | ConvertTo-Json -Compress -Depth 6
+        if($DeadlineUtcTicks -gt 0){
+            $status=Wait-LiveStatus -DeadlineUtcTicks $DeadlineUtcTicks -OnSample {
+                param($Sample)
+                [Console]::WriteLine(($Sample | ConvertTo-Json -Compress -Depth 6))
+                $script:StatusSampleWritten=$true
+            }
+            if(-not $script:StatusSampleWritten){$status | ConvertTo-Json -Compress -Depth 6}
+        }else{
+            Wait-LiveStatus | ConvertTo-Json -Compress -Depth 6
+        }
         return
     }
 
     New-Item -ItemType Directory -Path $script:StateDirectory -Force | Out-Null
+    $result.SessionId=if($Action -eq 'On'){$OperationId}else{[string](Read-Json $script:SessionFile).Id}
     Set-Progress 'Операция получила блокировку защиты…'
     if(Test-CancelRequested){
         $failure=[InvalidOperationException]::new('The operation was cancelled by an emergency recovery request.')
@@ -109,16 +121,14 @@ try {
     if($Action -eq 'Off'){
         Assert-QBitClosed
         Set-Progress 'Останавливаю Happ и возвращаю исходные настройки…'
-        Set-SessionStopping
-        Restore-SwitchSession
+        Restore-SwitchSession -BeforeRestore {Set-SessionStopping}
         $result.Status=Wait-LiveStatus
         if($result.Status.Mode -ne 'Off'){throw ('Happ или защита ещё активны. '+$result.Status.Reason)}
         $result.InternetWorking=(Invoke-IPProbe).Valid
     } elseif($Action -eq 'EmergencyOff'){
         Assert-QBitClosed
         Set-Progress 'Восстанавливаю исходные настройки после аварийного запроса…'
-        Set-SessionStopping
-        Restore-SwitchSession
+        Restore-SwitchSession -BeforeRestore {Set-SessionStopping}
         $result.Status=Wait-LiveStatus
         if($result.Status.Mode -ne 'Off'){throw ('Happ или защита ещё активны. '+$result.Status.Reason)}
         $result.InternetWorking=(Invoke-IPProbe).Valid
@@ -144,6 +154,7 @@ try {
             }
             $session=[pscustomobject]@{
                 Schema=2;Id=$OperationId;OwnerSid=$ExpectedSid;ControllerPid=$PID;Phase='Starting'
+                ShutdownOperationId=$null;ShutdownAction=$null
                 DnsOriginal=(Get-HappSetting 'localDns');BootstrapOriginal=$bootstrap;DnsVariant=$null
                 Selection=$selection;PreviousExit=$null;GuardSettings=$guardSettings;HappRestartAttempts=0
             }
@@ -197,6 +208,7 @@ try {
     $result.Success=$true
 } catch {
     if($Action -eq 'Status'){
+        if($script:StatusSampleWritten){exit 1}
         [pscustomobject]@{
             Mode='Unknown';ReasonCode='StatusUnavailable';Reason='Не удалось подтвердить состояние защиты.'
             ReasonDetails=@($_.Exception.Message);Time=[DateTimeOffset]::UtcNow.ToString('o')

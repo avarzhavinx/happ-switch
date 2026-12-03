@@ -1,12 +1,94 @@
 ﻿# Local unit-style checks. No firewall, VPN or registry mutation.
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot
+$scriptFiles=@(Get-ChildItem -LiteralPath (Join-Path $root 'scripts') -Recurse -File -Force -Filter '*.ps1')
+$scriptAsts=@{}
+$parseFailures=@(foreach($file in $scriptFiles){
+    $tokens=$null; $errors=$null
+    $scriptAsts[$file.FullName]=[Management.Automation.Language.Parser]::ParseFile($file.FullName,[ref]$tokens,[ref]$errors)
+    foreach($errorRecord in $errors){
+        '{0}:{1}: {2}' -f $file.FullName,$errorRecord.Extent.StartLineNumber,$errorRecord.Message
+    }
+})
+if($parseFailures.Count){throw ($parseFailures -join [Environment]::NewLine)}
+"PASS: PowerShell syntax in all $($scriptFiles.Count) scripts."
+
 . (Join-Path $root 'scripts\Guard.Common.ps1')
 . (Join-Path $root 'scripts\Torrent.Common.ps1')
 
 function Assert($Condition,[string]$Message) {
     if(-not $Condition){throw $Message}
 }
+
+& {
+    $controllerAst=$scriptAsts[(Join-Path $root 'scripts\Controller.ps1')]
+    $stopping=$controllerAst.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Set-SessionStopping'},$false)
+    $dispatch=$controllerAst.Find({param($node) $node -is [Management.Automation.Language.IfStatementAst] -and $node.Clauses[0].Item1.Extent.Text -eq '$Action -eq ''Off'''},$false)
+    . ([scriptblock]::Create($stopping.Extent.Text))
+    $off=[scriptblock]::Create(($dispatch.Clauses[0].Item2.Statements.Extent.Text -join [Environment]::NewLine))
+    $Action='Off'
+    $OperationId='0123456789abcdef0123456789abcdef'
+    $ExpectedSid='S-1-5-21-1'
+    $result=@{}
+    $mock=@{Session='{"Id":"older-session","OwnerSid":"S-1-5-21-1","Phase":"On"}' | ConvertFrom-Json; Restored=$false}
+    function Assert-QBitClosed {}
+    function Set-Progress {param($Message)}
+    function Read-Json {param($Path) $mock.Session}
+    function Write-Json {
+        param($Path,$Value)
+        Assert ($Path -eq $script:SessionFile -and $Value.Phase -eq 'Stopping' -and $Value.ShutdownOperationId -eq $OperationId -and
+            $Value.ShutdownAction -eq 'Off') 'Off did not persist the shutdown identity in the legacy session before rollback.'
+        $mock.Session=$Value
+    }
+    function Restore-SwitchSession {
+        param([scriptblock]$BeforeRestore)
+        & $BeforeRestore
+        Assert ($mock.Session.Phase -eq 'Stopping' -and $mock.Session.ShutdownOperationId -eq $OperationId) 'Off reached rollback without the upgraded stopping session.'
+        $mock.Restored=$true
+    }
+    function Wait-LiveStatus {[pscustomobject]@{Mode='Off'}}
+    function Invoke-IPProbe {[pscustomobject]@{Valid=$true}}
+    & $off
+    Assert ($mock.Restored -and $result.Status.Mode -eq 'Off') 'Off did not finish through the mocked rollback.'
+}
+'PASS: Off upgrades a legacy JSON session before rollback.'
+
+& {
+    $wrapperAst=$scriptAsts[(Join-Path $root 'scripts\Emergency-Off.ps1')]
+    foreach($name in @('Invoke-Controller','Write-LaunchFailure')){
+        $definition=$wrapperAst.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$false)
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+    $OperationId='0123456789abcdef0123456789abcdef'
+    $ExpectedSid='S-1-5-21-1'
+    $DeadlineUtcTicks=[DateTime]::UtcNow.AddSeconds(-1).Ticks
+    $ps='fake-powershell'; $controller='fake-controller.ps1'
+    $resultPath=Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N')+'.result.json')
+    $launchPath=Join-Path $script:DataDirectory ($OperationId+'.launch.json')
+    $writes=[Collections.Generic.List[object]]::new()
+    $mock=@{LaunchFails=$false}
+    $child=[pscustomobject]@{Id=42;StartTime=[DateTime]::UtcNow;Waited=$false;Disposed=$false}
+    $child | Add-Member ScriptMethod WaitForExit {param($timeout) if($null -ne $timeout){throw 'Wrapper limited its wait on the real child.'}; $this.Waited=$true}
+    $child | Add-Member ScriptMethod Dispose {$this.Disposed=$true}
+    function Start-Process {
+        param($FilePath,$ArgumentList,$WindowStyle,[switch]$PassThru)
+        if($mock.LaunchFails){throw 'Simulated launch failure.'}
+        $child
+    }
+    function New-Item {param($ItemType,$Path,[switch]$Force)}
+    function Write-Json {param($Path,$Value) $writes.Add(@{Path=$Path;Record=$Value})}
+    function Write-Host {param($Object)}
+    Assert (-not (Invoke-Controller)) 'A child without a result was reported as successful.'
+    Assert ($child.Waited -and $child.Disposed -and $writes.Count -eq 1 -and
+        [IO.Path]::GetFileName($writes[0].Path) -eq ($OperationId+'.child.json') -and
+        $writes[0].Record.ControllerPid -eq $child.Id -and
+        $writes[0].Record.ControllerStartTimeUtcTicks -eq $child.StartTime.Ticks) 'The wrapper did not publish and wait on the child, or wrote a competing result.'
+    $mock.LaunchFails=$true
+    $writes.Clear()
+    Assert (-not (Invoke-Controller) -and $writes.Count -eq 1 -and $writes[0].Path -eq $launchPath -and
+        -not $writes[0].Record.Success) 'A pre-launch failure was not isolated from the controller result.'
+}
+'PASS: emergency handoff tracks the child, leaves the final result to the controller, and reports launch failures separately.'
 
 # Pure state-machine checks. These instantiate only the UI lifecycle model and
 # never launch the app, child processes, firewall commands or file mutations.
@@ -40,6 +122,40 @@ Add-Type -Path (Join-Path $PSScriptRoot 'OperationState.cs')
     $state.Observe('Off',$false)
     Assert (-not $state.TimedOut -and -not $state.MayBeActive -and $state.CanEnable -and $state.CanDisable -and -not $state.CanEmergency) 'A correlated, verified Off observation did not clear timeout recovery state.'
 
+    Assert ($state.BeginOperation('cancelled-uac','On')) 'Could not begin the UAC cancellation case.'
+    $uac=[Threading.Tasks.Task]::FromException([ComponentModel.Win32Exception]::new(1223))
+    Assert ([HappSwitch.OperationState]::WaitWithin($uac,100).GetAwaiter().GetResult()) 'UAC cancellation was not recognized as a completed launch attempt.'
+    $state.EndOperation($false)
+    Assert ($state.Mode -eq 'Off' -and $state.CanEnable -and $state.CanDisable -and -not $state.PendingOperationId) 'UAC cancellation invalidated the verified state or kept the gate closed.'
+
+    Assert ($state.BeginOperation('no-result','On')) 'Could not begin the missing-result case.'
+    $state.EndOperation($true)
+    Assert ($state.IsPending('no-result','On') -and -not $state.IsPending('no-result','Off') -and $state.CanDisable) 'The timeout lost its action or made recovery unavailable.'
+    $state.CompletePending('other-operation')
+    Assert ($state.TimedOut -and $state.IsPending('no-result','On')) 'An unrelated completion released the pending operation.'
+    $state.CompletePending('no-result')
+    Assert (-not $state.TimedOut -and -not $state.PendingOperationId) 'Process exit without a result left a timeout gate.'
+    $state.Observe('Attention',$false)
+    Assert ($state.CanEnable -and $state.CanDisable) 'Confirmed GuardOff after a missing result still blocked the controls.'
+
+    Assert ($state.BeginOperation('late-result','Off')) 'Could not begin the late-result case.'
+    $state.EndOperation($true)
+    $state.CompletePending('late-result')
+    $state.Observe('Off',$false)
+    Assert ($state.BeginOperation('new-action','On')) 'A completed late result left the old gate closed.'
+    $state.CompletePending('late-result')
+    Assert ($state.Busy -and $state.OperationId -eq 'new-action') 'An older late completion released a newer operation.'
+    $state.EndOperation($false)
+
+    $stateType=[HappSwitch.OperationState]
+    Assert ($stateType::MatchesOperationRecord('op','Off','session','op','Off','session',$true,$false) -and
+        -not $stateType::MatchesOperationRecord('op','Off','session','other-op','Off','session',$true,$false) -and
+        -not $stateType::MatchesOperationRecord('op','Off','session','op','On','session',$true,$false) -and
+        -not $stateType::MatchesOperationRecord('op','Off','session','op','Off','other-session',$true,$false) -and
+        -not $stateType::MatchesOperationRecord('op','Off','session','op','Off','',$true,$true) -and
+        $stateType::MatchesOperationRecord('op','Off','session','op','Off','',$false,$true) -and
+        -not $stateType::MatchesOperationRecord('op','Off','session','op','Off','',$false,$false)) 'Progress/result correlation accepted an unrelated or invalid record.'
+
     $recovery=[HappSwitch.OperationState]::new()
     $recovery.Observe('On',$true)
     Assert ($recovery.MayBeActive -and $recovery.CanDisable -and $recovery.CanEmergency -and $recovery.CloseDecision -eq 'Prompt') 'Recovery-needed status did not preserve emergency actions.'
@@ -65,7 +181,7 @@ Add-Type -Path (Join-Path $PSScriptRoot 'OperationState.cs')
     $faulted=[Threading.Tasks.Task]::FromException([InvalidOperationException]::new('mock child/UAC failure'))
     Assert ([HappSwitch.OperationState]::WaitWithin($faulted,100).GetAwaiter().GetResult()) 'WaitWithin treated a completed faulted child/UAC task as still running.'
 }
-'PASS: UI operation lifecycle, close decisions, startup recovery and task timeout state.'
+'PASS: UI lifecycle, UAC cancellation, missing and late results, stale record correlation, and recovery actions.'
 
 $v4=[pscustomobject]@{RemoteAddress='203.0.113.17';RemotePort=443}
 $v6=[pscustomobject]@{RemoteAddress='2001:db8::17';RemotePort=8443}
@@ -446,7 +562,8 @@ Assert (-not (Compare-FirewallField '2001:db8::/32' '2001:db8::' -Address)) 'Bro
 'PASS: adapter-specific route stabilization, transient rebind retry, creation, journaling order and structured timeout.'
 
 & {
-    $mock=[pscustomobject]@{Samples=0;Waits=0;Probes=0;ReadyAfter=3;ForeignDns=$false;ExtraAllow=$false}
+    $mock=[pscustomobject]@{Samples=0;Waits=0;Probes=0;ReadyAfter=3;ForeignDns=$false;ExtraAllow=$false
+        ChangeDuringDns=$false;HttpsReady=$true;ProbeTimeouts=[Collections.Generic.List[int]]::new()}
     $state=[pscustomobject]@{Active=$true;Id='mock-guard';TunnelInterfaceGuid='interface'}
     $session=[pscustomobject]@{Id=$state.Id;Phase='On';DnsVariant='TunneledDns'}
     function Read-Json {param($Path) if($Path -eq $script:StateFile){$state}else{$session}}
@@ -465,10 +582,14 @@ Assert (-not (Compare-FirewallField '2001:db8::/32' '2001:db8::' -Address)) 'Bro
         param([switch]$Effective)
         if($mock.ForeignDns){[pscustomobject]@{Namespace='.';NameServers='100.100.100.100'}}
     }
-    function Invoke-IPProbe {param([switch]$AlternateIPv4) $mock.Probes++;[pscustomobject]@{Valid=$true}}
-    function Test-HappFreshDns {$true}
+    function Invoke-IPProbe {
+        param([switch]$AlternateIPv4,[int]$TimeoutSeconds=5)
+        $mock.Probes++;$mock.ProbeTimeouts.Add($TimeoutSeconds)
+        [pscustomobject]@{Valid=$mock.HttpsReady}
+    }
+    function Test-HappFreshDns {param([long]$DeadlineUtcTicks) if($mock.ChangeDuringDns){$mock.ExtraAllow=$true};$true}
     function Get-QBitStatus {param($GuardVerified) [pscustomobject]@{TunnelOnly=$GuardVerified}}
-    function Start-Sleep {param($Seconds) Assert ($Seconds -eq 2) 'Unexpected settle delay.'; $mock.Waits++}
+    function Start-Sleep {param($Seconds,$Milliseconds) Assert ($Seconds -eq 2 -or $Milliseconds -in (1..2000)) 'Unexpected settle delay.'; $mock.Waits++}
     $status=Wait-LiveStatus
     Assert ($status.Mode -eq 'On' -and $mock.Samples -eq 3 -and $mock.Waits -eq 2 -and $mock.Probes -eq 1) 'Retry did not recover a verified transient route failure.'
     $mock.Samples=0;$mock.Waits=0;$mock.Probes=0;$mock.ReadyAfter=9
@@ -485,8 +606,18 @@ Assert (-not (Compare-FirewallField '2001:db8::/32' '2001:db8::' -Address)) 'Bro
     $mock.ExtraAllow=$false;$mock.ForeignDns=$false;$state.TunnelInterfaceGuid='old-interface'
     $status=Wait-LiveStatus
     Assert ($status.Mode -eq 'Attention' -and $status.ReasonCode -eq 'TunnelRecreated' -and $status.Reason -like '*Выключить*' -and $mock.Probes -eq 0) 'A new GUID outside setup was reported as an active, verified binding.'
+    $state.TunnelInterfaceGuid='interface';$mock.ChangeDuringDns=$true
+    $status=Get-LiveStatus
+    Assert ($status.Mode -eq 'Attention' -and -not $status.Guard -and $status.ReasonCode -eq 'UnexpectedAllow') 'An outbound allow added during DNS probing was published as On.'
+
+    $mock.ChangeDuringDns=$false;$mock.ExtraAllow=$false;$mock.HttpsReady=$false;$mock.ProbeTimeouts.Clear()
+    $samples=[Collections.Generic.List[object]]::new()
+    $status=Wait-LiveStatus -DeadlineUtcTicks ([DateTime]::UtcNow.AddSeconds(4).Ticks) -OnSample {param($sample) $samples.Add($sample)}
+    Assert ($samples.Count -gt 0 -and $samples[$samples.Count-1].ReasonCode -eq 'VpnHttps' -and
+        $status.Mode -eq 'Attention' -and $status.ReasonCode -eq 'VpnHttps' -and $status.SessionId -eq $session.Id -and
+        $mock.ProbeTimeouts.Count -gt 0 -and ($mock.ProbeTimeouts | Measure-Object -Maximum).Maximum -lt 5) 'The deadline did not limit HTTPS probes or retain the diagnosed failure.'
 }
-'PASS: status settles, stays read-only, and supplies timestamped Russian reasons for persistent failures.'
+'PASS: status retries within its deadline, retains diagnosed failures, and detects firewall drift during probes.'
 
 & {
     function Start-Sleep {param($Seconds)}
@@ -527,16 +658,29 @@ Assert (-not (Test-DirectTCP '127.0.0.1' $port)) 'TCP probe reported a closed li
 & {
     $script:StateFile=Join-Path ([IO.Path]::GetTempPath()) ('happ-recovery-test-'+[guid]::NewGuid().ToString('N')+'.json')
     $fixture=[pscustomobject]@{
-        Active=$true
+        Active=$true;Id='owned-session';Endpoints=@($v4,$v6);BootstrapDoH=$true
         Profiles=@('Domain','Private','Public' | ForEach-Object {[pscustomobject]@{Name=$_;DefaultOutboundAction='Allow'}})
         DisabledAllowRules=@('restore-me')
     }
     $mockProfiles=@('Domain','Private','Public' | ForEach-Object {[pscustomobject]@{Name=$_;DefaultOutboundAction='Block'}})
+    $ownedRules=@(New-GuardRules $fixture.Endpoints $fixture.BootstrapDoH | ForEach-Object {
+        $fields=$_.Clone();$fields.Group=$script:GuardGroup;$fields.Profile='Any';$fields.Enabled='True';$fields.Direction='Outbound'
+        if(-not $fields.Action){$fields.Action='Allow'}
+        $fields.Description=''
+        [pscustomobject]$fields
+    })
     $mockRules=@(
         [pscustomobject]@{Name='restore-me';Group='original';Enabled='False';Direction='Outbound';Action='Allow'},
-        [pscustomobject]@{Name='always-disabled';Group='original';Enabled='False';Direction='Outbound';Action='Allow'},
-        [pscustomobject]@{Name='guard-tun';Group=$script:GuardGroup;Enabled='True';Direction='Outbound';Action='Allow'}
-    )
+        [pscustomobject]@{Name='always-disabled';Group='original';Enabled='False';Direction='Outbound';Action='Allow'}
+    )+$ownedRules
+    $wrongSession=[pscustomobject]@{Id='old-session';Phase='Off'}
+    function Read-Json {param($Path) if($Path -eq $script:SessionFile){$wrongSession}else{Microsoft.PowerShell.Utility\ConvertFrom-Json ([IO.File]::ReadAllText($Path))}}
+    function Get-NetFirewallApplicationFilter {process{$_}}
+    function Get-NetFirewallServiceFilter {process{$_}}
+    function Get-NetFirewallPortFilter {process{$_}}
+    function Get-NetFirewallInterfaceFilter {process{$_}}
+    function Get-NetFirewallInterfaceTypeFilter {process{$_}}
+    function Get-NetFirewallAddressFilter {process{$_}}
     function Get-FirewallRules {param($Store) $mockRules | Where-Object {-not $_.Removed}}
     function Set-NetFirewallProfile {
         param($PolicyStore,$Name,$DefaultOutboundAction)
@@ -545,14 +689,48 @@ Assert (-not (Test-DirectTCP '127.0.0.1' $port)) 'TCP probe reported a closed li
     function Get-NetFirewallProfile {param($PolicyStore) $mockProfiles}
     function Enable-NetFirewallRule {process{$_.Enabled='True'}}
     function Remove-NetFirewallRule {process{$_ | Add-Member -NotePropertyName Removed -NotePropertyValue $true}}
+    function Stop-Happ {throw 'Happ must not be stopped in the ownership refusal test.'}
     try {
+        Write-Json $script:StateFile $fixture
+        $refused=$false
+        try{Restore-SwitchSession -BeforeRestore {throw 'Stopping phase changed before ownership check.'}}catch{$refused=$_.Exception.Message -like '*другая копия*'}
+        Assert $refused 'A different saved session was allowed to restore this guard.'
+        $ownedRules[0].Description='HappSwitchSession=foreign-session'
+        $refused=$false
+        try{Restore-GuardBackup $fixture}catch{$refused=$_.Exception.Message -match 'друг(ая|ой) копи'}
+        Assert ($refused -and $fixture.Active -and $mockRules[0].Enabled -eq 'False' -and -not $ownedRules[0].Removed -and
+            @($mockProfiles | Where-Object DefaultOutboundAction -ne 'Block').Count -eq 0) 'Foreign rules reached a firewall restore mutation.'
+        $ownedRules[0].Description=''
+        $ownedRules[0].InterfaceAlias='Ethernet'
+        $refused=$false
+        try{Restore-GuardBackup $fixture}catch{$refused=$_.Exception.Message -like '*другая копия*'}
+        Assert $refused 'A legacy guard rule with different filters was accepted.'
+        $ownedRules[0].InterfaceAlias=$script:TunnelAlias
+
+        $ownedRules[0] | Add-Member NoteProperty Removed $true
+        $refused=$false
+        try{Assert-GuardOwnership $fixture | Out-Null}catch{$refused=$_.Exception.Message -like '*другая копия*'}
+        Assert $refused 'An incomplete unmarked rule set was treated as proof of legacy ownership.'
+        $ownedRules[0].PSObject.Properties.Remove('Removed')
+
+        $marked=$fixture.PSObject.Copy()
+        $marked | Add-Member NoteProperty RuleOwnerMarker ('HappSwitchSession='+$fixture.Id)
+        $refused=$false
+        try{Assert-GuardOwnership $marked | Out-Null}catch{$refused=$_.Exception.Message -like '*другая копия*'}
+        Assert $refused 'Unmarked rules were accepted for a marked guard session.'
+        foreach($rule in $ownedRules){$rule.Description=$marked.RuleOwnerMarker}
+        $ownedRules[0] | Add-Member NoteProperty Removed $true
+        Assert-GuardOwnership $marked $fixture.Id | Out-Null
+        $ownedRules[0].PSObject.Properties.Remove('Removed')
+        foreach($rule in $ownedRules){$rule.Description=''}
         Restore-GuardBackup $fixture
         Assert ((Read-Json $script:StateFile).Active -eq $false) 'An interrupted guard was not marked inactive after restore.'
-        Assert ($mockRules[0].Enabled -eq 'True' -and $mockRules[1].Enabled -eq 'False' -and $mockRules[2].Removed) 'Incorrect rule restore.'
+        Assert ($mockRules[0].Enabled -eq 'True' -and $mockRules[1].Enabled -eq 'False' -and
+            @($ownedRules | Where-Object {-not $_.Removed}).Count -eq 0) 'Incorrect rule restore.'
         Assert (@($mockProfiles | Where-Object DefaultOutboundAction -ne 'Allow').Count -eq 0) 'Firewall defaults were not restored.'
     } finally {[IO.File]::Delete($script:StateFile)}
 }
-'PASS: mocked recovery restores only journaled rules and removes the guard.'
+'PASS: rollback refuses mismatched sessions and foreign rules, and restores a matching legacy policy.'
 
 & {
     $mockResults=@{
@@ -753,10 +931,10 @@ Assert (-not (Test-DirectTCP '127.0.0.1' $port)) 'TCP probe reported a closed li
 
 & {
     $session=[pscustomobject]@{
-        Phase='Starting';Selection=@();PreviousExit='203.0.113.17';HappRestartAttempts=2
+        Id='own-session';Phase='Starting';Selection=@();PreviousExit='203.0.113.17';HappRestartAttempts=2
         DnsOriginal=[pscustomobject]@{Name='localDns'};BootstrapOriginal=@()
     }
-    $firewall=[pscustomobject]@{Active=$true}
+    $firewall=[pscustomobject]@{Active=$true;Id=$session.Id;Endpoints=@($v4,$v6);BootstrapDoH=$true}
     $events=[Collections.Generic.List[string]]::new()
     function Read-Json {
         param($Path)

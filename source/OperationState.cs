@@ -7,6 +7,7 @@ namespace HappSwitch {
         public string OperationId { get; private set; }
         public string Action { get; private set; }
         public string PendingOperationId { get; private set; }
+        public string PendingAction { get; private set; }
         public bool Checking { get; private set; }
         public bool TimedOut { get; private set; }
         public bool RecoveryNeeded { get; private set; }
@@ -19,7 +20,7 @@ namespace HappSwitch {
 
         public OperationState() {
             Mode="Unknown";
-            OperationId=Action=PendingOperationId="";
+            OperationId=Action=PendingOperationId=PendingAction="";
         }
 
         public bool BeginOperation(string id,string action) {
@@ -32,6 +33,7 @@ namespace HappSwitch {
         public void EndOperation(bool timedOut) {
             if(timedOut) {
                 PendingOperationId=OperationId;
+                PendingAction=Action;
                 TimedOut=true;
                 Invalidate();
             }
@@ -58,7 +60,20 @@ namespace HappSwitch {
         }
 
         public void CompletePending(string id) {
-            if(PendingOperationId==id) PendingOperationId="";
+            if(PendingOperationId==id) { PendingOperationId=""; PendingAction=""; TimedOut=false; }
+        }
+
+        public bool IsPending(string id,string action) {
+            return PendingOperationId==id && PendingAction==action;
+        }
+
+        public static bool MatchesOperationRecord(string expectedId,string expectedAction,string expectedSessionId,
+            string recordId,string recordAction,string recordSessionId,bool hasSessionId,bool allowLegacySession) {
+            if(string.IsNullOrEmpty(expectedId)||recordId!=expectedId||recordAction!=expectedAction)return false;
+            if(string.IsNullOrEmpty(expectedSessionId))return string.IsNullOrEmpty(recordSessionId);
+            if(!hasSessionId)return allowLegacySession;
+            if(string.IsNullOrEmpty(recordSessionId))return false;
+            return recordSessionId==expectedSessionId;
         }
 
         public static string ResolveClose(string choice,bool trayAvailable,bool operationInProgress) {

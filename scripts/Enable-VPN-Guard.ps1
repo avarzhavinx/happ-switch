@@ -8,6 +8,15 @@ Assert-Administrator
 if($Session.Id -ne (Read-Json $script:SessionFile).Id -or $Session.Phase -ne 'Starting' -or $Session.ControllerPid -ne $PID){
     throw 'Start guard setup through Happ Switch.'
 }
+$existingGuard=@(Get-FirewallRules PersistentStore | Where-Object Group -eq $script:GuardGroup)
+if($existingGuard.Count){
+    $previous=Read-Json $script:StateFile
+    if(-not $previous -or -not $previous.Active -or $previous.Id -ne $Session.Id){
+        throw 'Правила защиты уже принадлежат другой копии Happ Switch или не совпадают с её журналом. Они не изменены; выключите защиту из этой копии.'
+    }
+    Assert-GuardOwnership $previous ([string]$Session.Id) | Out-Null
+    throw 'В этом сеансе уже есть правила Happ Guard. Повторный запуск остановлен до изменения резервной копии.'
+}
 
 $profiles=@(Get-NetFirewallProfile -PolicyStore PersistentStore |
     Select-Object Name,@{Name='DefaultOutboundAction';Expression={[string]$_.DefaultOutboundAction}})
@@ -50,12 +59,12 @@ try {
     else{[IO.File]::Move($export,$backup)}
 }finally{if([IO.File]::Exists($export)){[IO.File]::Delete($export)}}
 $state=[pscustomobject]@{
-    Schema=2;Active=$true;Id=$Session.Id;Profiles=$profiles;DisabledAllowRules=@()
+    Schema=2;Active=$true;Id=$Session.Id;RuleOwnerMarker=('HappSwitchSession='+$Session.Id);Profiles=$profiles;DisabledAllowRules=@()
     Endpoints=$endpoints;BootstrapDoH=$BootstrapDoH;CreatedAt=[DateTimeOffset]::UtcNow.ToString('o')
     TunnelInterfaceGuid=$null;Exceptions=$exceptions;BlockTransitionTunnels=$true
 }
 Write-Json $script:StateFile $state
-$common=@{Direction='Outbound';Enabled='True';Profile='Any';Group=$script:GuardGroup;PolicyStore='PersistentStore'}
+$common=@{Direction='Outbound';Enabled='True';Profile='Any';Group=$script:GuardGroup;PolicyStore='PersistentStore';Description=('HappSwitchSession='+$Session.Id)}
 foreach($spec in $specs){
     if(-not $spec.Action){$spec.Action='Allow'}
     if($spec.Name -eq ($script:GuardPrefix+'Tunnel')){Sync-GuardTunnelBinding $state -Spec $spec -Common $common}
