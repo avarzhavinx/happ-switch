@@ -1,0 +1,8 @@
+# Runtime state, logs and private configuration
+data/
+*.log
+config.json
+
+# Build output and binaries
+out/
+*.exe
